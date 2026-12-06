@@ -157,7 +157,10 @@ function matchRule(list, text, pos, allowPrefix, atLineStart, direction = 'open'
       return { kind: 'complete', length: rule.token.length, rule }
     }
 
-    if (allowPrefix && rule.token.startsWith(lower)) return { kind: 'prefix' }
+    // 行首冒号式标签不做「前缀持有」：否则普通英文单词开头（如 "a"、"and"）
+// 会被当成 `analysis:` 的前缀而卡住，破坏干净流的 chunk 边界。
+    // 行首标签通常在同一个 chunk 里整段到达；拆开时会按普通文本放行（保守）。
+    if (allowPrefix && rule.lineStart !== true && rule.token.startsWith(lower)) return { kind: 'prefix' }
   }
 
   for (const rule of list) {
@@ -311,7 +314,6 @@ class Engine {
 
   note(key, movedChars) {
     this.stats.strippedChunks += 1
-    this.stats.movedChars += movedChars
     if (typeof key === 'string') {
       this.stats.byModel[key] = (this.stats.byModel[key] ?? 0) + movedChars
     }
@@ -459,6 +461,7 @@ class Engine {
       state.thinkOpen = true
       state.pendingStart = null
       state.hold = text.slice(open.length)
+      if (state.hold.startsWith(' ')) state.hold = state.hold.slice(1)
       return
     }
 
@@ -498,6 +501,7 @@ class Engine {
   pushThinking(state, out, text) {
     if (text.length === 0) return
     state.thinkText += text
+    this.stats.movedChars += text.length
     out.push({ type: 'reasoning-delta', index: state.thinkOpen ? state.activeIndex : state.base, text })
     state.lastChar = text[text.length - 1]
   }
@@ -539,6 +543,7 @@ class Engine {
           }
           this.pushThinking(state, out, emitted)
           state.hold = text.slice(index + hit.length)
+          if (state.hold.startsWith(' ')) state.hold = state.hold.slice(1)
           this.closeThinking(state, out, true)
           // 剩余正文立刻继续处理，别等到下一个 chunk
           if (state.mode === 'text') this.drainText(state, out, flush)
@@ -652,6 +657,7 @@ class Engine {
         if (hit !== null && hit.kind === 'complete') {
           emit()
           state.hold = text.slice(index + hit.length)
+          if (state.hold.startsWith(' ')) state.hold = state.hold.slice(1)
           this.openThinking(state, out, hit.rule)
           return
         }
@@ -779,21 +785,9 @@ function wrapStream(upstream, engine, key, mode) {
   const state = { disabled: false }
 
   return (async function* () {
-    // A 类：零改动、零缓冲，逐 chunk 透传
-    if (mode === 'A') {
-      let sawTag = false
-      for await (const chunk of upstream) {
-        if (chunk !== null && typeof chunk === 'object' && chunk.type === 'text-delta'
-          && typeof chunk.text === 'string' && /<think|<summary|\[think|【思考】|^think:/i.test(chunk.text)) {
-          sawTag = true
-        }
-        yield chunk
-      }
-      if (sawTag) engine.log('debug', `think-strip: ${key} cached as A but saw tag-like text`)
-      return
-    }
-
+    const movedBefore = engine.stats.movedChars
     let strayed = false
+
     try {
       for await (const chunk of upstream) {
         let outs
@@ -825,11 +819,13 @@ function wrapStream(upstream, engine, key, mode) {
       for (const item of engine.end()) yield item
     }
 
-    const moved = engine.stats.movedChars
+    // 判类只影响「要不要学习」，不影响「要不要剥离」：
+    // 即使是缓存为 A 的模型，一旦本轮真的出现标签，也必须剥离。
+    const moved = engine.stats.movedChars - movedBefore
     if (moved > 0) {
-      engine.note(key, 0)
-      engine.remember(key, 'B', null)
-      engine.log('debug', `think-strip: provider=${key} moved=${moved} chars`)
+      if (mode !== 'B') engine.remember(key, 'B', null)
+      engine.log('debug', `think-strip: provider=${key} model=${key} moved=${moved} chars`)
+      engine.note(key, moved)
     } else if (mode === 'probe' && !strayed) {
       engine.remember(key, 'A', null)
     }
