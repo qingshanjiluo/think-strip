@@ -34,7 +34,22 @@ const DEFAULTS = {
   requestWrap: false,
   overrides: {},
   extraPatterns: [],
+  promptInjection: {
+    enabled: true,
+    when: 'b-only', // always | b-only | off
+    order: 60,
+    text: '',
+  },
 }
+
+/** 默认注入文案（强化版）：明确禁止、给出反例、指向 reasoning 通道。 */
+const DEFAULT_INJECTION = [
+  '【输出约束】回复正文里不要出现任何思考标记，包括但不限于：',
+  '<thinking>…</thinking>、<reasoning>…</reasoning>、<summary>…</summary>、',
+  '[think]…[/think]、【思考】、【摘要】、行首 "思考：" / "Thinking:"。',
+  '需要推理时请使用独立的 reasoning 通道；正文只保留给用户的最终答复。',
+  '不要用代码围栏或引号包裹这些标签来绕过本约束。',
+].join('')
 
 const FENCE = /^(```|~~~)/
 
@@ -91,8 +106,18 @@ function buildRules(extraPatterns = []) {
     opens.push({ token: `${tag}：`, style: 'exact', family: `line-${tag}`, lineStart: true, stopAtBlank: true })
   }
 
+  // Markdown 标题 / 粗体式（行首，到空行）
+  opens.push({
+    regex: /^#{1,6}[ \t]*(thinking|reasoning|analysis|summary|reflection|plan|思考|分析|摘要|反思|计划)[ \t]*[:：]?[ \t]*\r?\n?/i,
+    style: 'regex', family: 'md-heading', lineStart: true, stopAtBlank: true,
+  })
+  opens.push({
+    regex: /^\*\*[ \t]*(thinking|reasoning|analysis|summary|reflection|plan|思考|分析|摘要|反思|计划)[ \t]*[:：][ \t]*\*\*[ \t]*\r?\n?/i,
+    style: 'regex', family: 'md-bold', lineStart: true, stopAtBlank: true,
+  })
+
   // 长 token 优先（避免 <think 先于 <thinking 命中）
-  opens.sort((a, b) => b.token.length - a.token.length)
+  opens.sort((a, b) => b.token?.length - a.token?.length)
   closes.sort((a, b) => b.token.length - a.token.length)
 
   const extras = []
@@ -112,24 +137,27 @@ function buildRules(extraPatterns = []) {
 function matchRule(list, text, pos, allowPrefix, atLineStart, direction = 'open') {
   const rest = text.slice(pos)
   if (rest.length === 0) return null
+  const lower = rest.toLowerCase()
 
   for (const rule of list) {
     if (rule.lineStart === true && !atLineStart) continue
+    if (rule.style === 'regex') continue
 
-    if (rest.startsWith(rule.token)) {
+    // 大小写不敏感：<THINKING> 与 <thinking> 等价
+    if (lower.startsWith(rule.token)) {
       if (rule.style === 'xml') {
-        const gt = rest.indexOf('>')
-        if (gt !== -1 && gt <= 200 && !rest.slice(0, gt).includes('\n')) {
+        const gt = lower.indexOf('>')
+        if (gt !== -1 && gt <= 200 && !lower.slice(0, gt).includes('\n')) {
           return { kind: 'complete', length: gt + 1, rule }
         }
         if (!allowPrefix) continue
-        if (gt === -1 && rest.length < 200 && !rest.includes('\n')) return { kind: 'prefix' }
+        if (gt === -1 && lower.length < 200 && !lower.includes('\n')) return { kind: 'prefix' }
         return null
       }
       return { kind: 'complete', length: rule.token.length, rule }
     }
 
-    if (allowPrefix && rule.token.startsWith(rest)) return { kind: 'prefix' }
+    if (allowPrefix && rule.token.startsWith(lower)) return { kind: 'prefix' }
   }
 
   for (const rule of list) {
@@ -424,6 +452,8 @@ class Engine {
       state.activeKind = 'reasoning'
       state.activeIndex = state.base
       state.familyStopAtBlank = open.rule?.stopAtBlank === true
+      state.thinkFamily = open.rule?.family ?? null
+      state.thinkName = open.rule?.name ?? null
       this.emitStart(state, out, 'reasoning', state.base)
       state.startSent = true
       state.thinkOpen = true
@@ -451,6 +481,18 @@ class Engine {
 
     // 普通文本：不在这里 flush block-start，交给 drainText（它还要做一次「只有结束标签」的回溯）
     state.mode = 'text'
+  }
+
+  /** 判断某个关闭标签是否只是「嵌套关闭」，不应结束当前思考块。 */
+  isNestedClose(state, rule) {
+    if (rule === undefined || rule === null) return false
+    if (state.thinkFamily !== null && state.thinkFamily !== undefined) {
+      if (rule.family !== undefined && rule.family !== state.thinkFamily) return true
+    }
+    if (state.thinkName !== null && state.thinkName !== undefined && typeof rule.name === 'string') {
+      if (rule.name.toLowerCase() !== String(state.thinkName).toLowerCase()) return true
+    }
+    return false
   }
 
   pushThinking(state, out, text) {
@@ -488,9 +530,26 @@ class Engine {
           return
         }
         if (hit !== null && hit.kind === 'complete') {
+          // 只认「同族」关闭标签：<thinking> 里的 </analysis> 属于嵌套，不算闭合
+          if (this.isNestedClose(state, hit.rule)) {
+            this.pushThinking(state, out, emitted)
+            state.hold = text.slice(index + hit.length)
+            this.drainThinking(state, out, flush)
+            return
+          }
           this.pushThinking(state, out, emitted)
           state.hold = text.slice(index + hit.length)
           this.closeThinking(state, out, true)
+          // 剩余正文立刻继续处理，别等到下一个 chunk
+          if (state.mode === 'text') this.drainText(state, out, flush)
+          return
+        }
+        // 嵌套标签：思考内部的 <analysis>…</analysis> 只吞标签，内容仍算思考
+        const nested = matchRule(this.rules.opens, text, index, !flush, atLineStart, 'open')
+        if (nested !== null && nested.kind === 'complete') {
+          this.pushThinking(state, out, emitted)
+          state.hold = text.slice(index + nested.length)
+          this.drainThinking(state, out, flush)
           return
         }
       }
@@ -778,9 +837,57 @@ function wrapStream(upstream, engine, key, mode) {
 }
 
 // ── 插件入口 ────────────────────────────────────────────────────────────────
+/** 当前装配上下文里该不该注入约束。 */
+  Engine.prototype.promptModeFor = function promptModeFor(context) {
+    const config = this.config.promptInjection ?? {}
+    if (this.config.enabled === false || config.enabled === false) return null
+    const when = config.when ?? 'b-only'
+    if (when === 'off') return null
+    if (when === 'always') return 'always'
+
+    // b-only：只有脏模型（或尚未判类）才注入，干净模型零扰动
+    const selection = context?.modelSelection ?? context?.resolve?.()
+    const provider = selection?.provider
+    const model = selection?.model
+    if (typeof provider !== 'string' || typeof model !== 'string') {
+      const route = context?.agent?.model?.current?.()
+      if (typeof route?.provider === 'string' && typeof route?.model === 'string') {
+        return this.resolveClass(`${route.provider}/${route.model}`) === 'A' ? null : 'b-only'
+      }
+      return 'b-only'
+    }
+    return this.resolveClass(`${provider}/${model}`) === 'A' ? null : 'b-only'
+  }
+
+  /** 注册提示词注入段（强化约束），返回 disposer。 */
+  function installPromptSection(engine, systemPrompt, ctx) {
+    if (systemPrompt === undefined || typeof systemPrompt.section !== 'function') return null
+    const config = engine.config.promptInjection ?? {}
+    if (engine.config.enabled === false || config.enabled === false) return null
+    const when = config.when ?? 'b-only'
+    if (when === 'off') return null
+    const text = typeof config.text === 'string' && config.text.length > 0 ? config.text : DEFAULT_INJECTION
+    const dispose = systemPrompt.section({
+      name: 'think-strip',
+      order: Number.isFinite(config.order) ? config.order : 60,
+      text: (context) => {
+        try {
+          if (engine.promptModeFor(context) === null) return ''
+          engine.stats.promptInjected = (engine.stats.promptInjected ?? 0) + 1
+          return text
+        } catch {
+          return text
+        }
+      },
+    })
+    if (typeof ctx?.effect === 'function') ctx.effect(() => dispose, 'think-strip: prompt section')
+    return dispose
+  }
+
 function apply(ctx, config = {}) {
   const engine = new Engine(config, ctx?.logger)
   const webServer = ctx?.webServer ?? (typeof ctx?.get === 'function' ? ctx.get('webServer') : undefined)
+  const systemPrompt = ctx?.systemPrompt ?? (typeof ctx?.get === 'function' ? ctx.get('systemPrompt') : undefined)
 
   ctx.on('llm/stream', (options, next) => {
     if (engine.config.enabled === false) return next()
@@ -829,6 +936,9 @@ function apply(ctx, config = {}) {
 
   engine.log('info', 'think-strip: ready (fail-open)')
 
+  // 提示词注入：走系统提示词的正式 section 注册，按判类动态生效
+  const promptDispose = installPromptSection(engine, systemPrompt, ctx)
+
   // 自证文件：不依赖 HTTP 与日志，重启后看这个文件就知道插件跑没跑
   try {
     const home = process.env.DSH_HOME || path.join(process.env.USERPROFILE || process.env.HOME || '.', '.dsh')
@@ -840,6 +950,13 @@ function apply(ctx, config = {}) {
         version: PACKAGE.version,
         enabled: engine.config.enabled !== false,
         routes: webServer !== undefined && typeof webServer.register === 'function',
+        promptInjection: promptDispose !== null,
+        promptWhen: engine.config.promptInjection?.when ?? 'b-only',
+        rules: {
+          opens: engine.rules.opens.length,
+          closes: engine.rules.closes.length,
+          extras: engine.rules.extras.length,
+        },
         stats: engine.stats,
         config: {
           maxTagHoldChars: engine.config.maxTagHoldChars,

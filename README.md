@@ -15,15 +15,17 @@
 
 | 能力 | 行为 |
 |---|---|
-| **识别** | 27 个 XML 字段名 + 8 个特殊 token + 17 个方括号 + 13 个中文全角 + 17 个行首冒号；另有**动态词根**兜底（任何含 `think/reason/plan/反思/推演…` 词根的 `<name>` 都识别） |
+| **识别** | 27 个 XML 字段名 + 8 个特殊 token + 17 个方括号 + 13 个中文全角 + 17 个行首冒号 + Markdown 标题/粗体式；**大小写不敏感**；另有**动态词根**兜底（任何含 `think/reason/plan/反思/推演…` 词根的 `<name>` 都识别） |
 | **剥离** | 逐字符状态机，删掉标签本体，只留正文；标签内文本不丢弃 |
 | **迁移** | 标签内文本改投 `reasoning-delta`，前端渲染成可折叠思考块（`dropThinkingInsteadOfMove: true` 则直接丢弃） |
 | **拆块** | 同一 index 里「正文 → 思考 → 正文」会拆出新的 index，并补齐 `block-start` / `block-end`，不让装配器错位 |
+| **嵌套** | `<thinking><analysis>…</analysis>继续</thinking>`：内层标签被吞、内容与外层同归思考；**只认同族关闭标签**，不会被内层 `</analysis>` 提前截断 |
 | **跨 chunk** | 每 index 独立残留缓冲（上限 `maxTagHoldChars`，默认 64），标签被切成 `<thi` + `nk>` 也能拼回 |
 | **代码保护** | ` ``` ` 与 `~~~` 围栏内默认不剥离，避免破坏用户代码/HTML |
 | **防误伤** | 白名单 + 词根判定，`<div>`/`<p>`/`<code>` 这类普通 HTML 不动（T14 守着） |
 | **判类** | 按 `provider/model`：`overrides` → 本地缓存（7 天）→ 首轮 probe；A 类直接逐 chunk 透传，零缓冲 |
-| **可观测** | 内存计数（`strippedChunks` / `movedChars` / `byModel`）、`GET /api/think-strip/stats`、`$DSH_HOME/think-strip-status.json` 自证文件 |
+| **提示词注入** | 走 `systemPrompt.section` 正规注册（不改 frozen 的 `options`）：默认只对**脏模型/未判类**注入「禁止在正文输出思考标签」的强化约束，干净模型零扰动；可配置 `when: always \| b-only \| off`、自定义文案与 order |
+| **可观测** | 内存计数（`strippedChunks` / `movedChars` / `byModel` / `promptInjected`）、`GET /api/think-strip/stats`、`$DSH_HOME/think-strip-status.json` 自证文件（含规则条数、注入是否启用） |
 | **fail-open** | 插件内部任何异常 → 记录 error 日志 + 原样透传原始 chunk，绝不让插件故障导致对话失败 |
 | **边界** | 绝不改 `tool-call-delta.argumentsDelta`（可能是 JSON）、不改 `usage` / `finish` |
 
@@ -41,18 +43,19 @@
 这条记录只能由插件在 `llm/stream` 里跑出来 —— 说明插件已挂载并在真实请求上生效。
 A 类的含义是「正文干净」，因此该会话的输出应当与未装插件时**完全一致**（零改动）。
 
-**2. 离线测试 22/22**
+**2. 离线测试 30/30**
 
 ```powershell
 cd F:\study\think-strip
-node --test test\strip.test.mjs test\dynamic.test.mjs test\apply.test.mjs
-# tests 22 / pass 22 / fail 0
+node --test test\strip.test.mjs test\dynamic.test.mjs test\apply.test.mjs test\prompt.test.mjs
+# tests 30 / pass 30 / fail 0
 ```
 
 | 组 | 覆盖点 |
 |---|---|
 | `strip.test.mjs`（T1–T10） | A 类逐字节不变、整块改写、标签切 4 段、正文夹标签拆块、代码围栏、`argumentsDelta` 不动、上游 throw 透传、只起始、只结束、注入故障 fail-open |
 | `dynamic.test.mjs`（T11–T18） | `reasoning_content`、`chain_of_thought`、`internal_monologue`、HTML 不误伤、`【反思】`、`[摘要]`、行首 `thinking:` 到空行、动态标签跨 chunk |
+| `prompt.test.mjs`（T19–T26） | 大小写 `\<THINKING\>`、`### Thinking`、`**思考：**`、嵌套 `<thinking><analysis>…`、属性 `<Reasoning type="x">`、注入段注册与 B/A 分流、`when=always/off`、自定义文案 |
 | `apply.test.mjs` | `llm/stream` 注册、`(options, next)` waterfall 行为、A 类逐 chunk 透传、`enabled:false` 零改动 |
 
 **3. 自证文件 / 诊断路由（重启后）**
@@ -85,6 +88,15 @@ notes  workings  self_reflection  metacognition  hidden_notes  inner
 **中文全角**：`【思考】【思维】【摘要】【推理】【分析】【反思】【草稿】【计划】【推演】【思路】【论证】【自省】【内心独白】` → 无闭合则到文末
 
 **行首冒号**：`think:` `thinking:` `summary:` `reasoning:` `analysis:` `reflection:` `plan:` `draft:` `思考：` `摘要：` `推理：` `分析：` `反思：` `草稿：` `计划：` `推演：` `思路：` → 到空行或文末
+
+**Markdown 式**（行首，到空行）
+
+```
+### Thinking        ### 思考         ## Reasoning
+**Thinking:**       **思考：**       **Plan:**
+```
+
+**大小写与属性**：`<THINKING>`、`<Reasoning type="x">`、`<summary lang=zh>` 均按同一条规则处理。
 
 **动态词根**
 
@@ -133,9 +145,32 @@ cmd /c mklink /J "$profile\node_modules\think-strip" "F:\study\think-strip"
 | `cacheTtlMs` | `604800000` | 判类缓存 TTL（7 天） |
 | `stripInCodeFence` | `false` | 代码围栏内是否也剥离 |
 | `dropThinkingInsteadOfMove` | `false` | `true` = 丢弃思考，不转 reasoning |
-| `requestWrap` | `false` | 预留（请求侧约束）；当前版本不改写请求 |
+| `requestWrap` | `false` | 兼容旧配置；等价于 `promptInjection.enabled` |
 | `overrides` | `{}` | `{"provider/model": "A" \| "B"}` 手动覆盖 |
 | `extraPatterns` | `[]` | 追加起始标签正则，如 `["^<mytag>"]` |
+| `promptInjection.enabled` | `true` | 是否注册提示词注入段 |
+| `promptInjection.when` | `b-only` | `always` 对所有模型注入 / `b-only` 只对脏模型或未判类注入 / `off` 关闭 |
+| `promptInjection.order` | `60` | 注入段在系统提示词里的顺序 |
+| `promptInjection.text` | `""` | 自定义注入文案；留空用内置强化文案 |
+
+### 提示词注入怎么工作
+
+它不是去改 `options`（真实链路里 `options` 是 deep-frozen，改会抛错），而是注册一个
+**系统提示词 section**：
+
+```js
+ctx.systemPrompt.section({
+  name: 'think-strip',
+  order: 60,
+  text: (context) => engine.promptModeFor(context) === null ? '' : DEFAULT_INJECTION,
+})
+```
+
+`promptModeFor` 用装配上下文里的 `modelSelection`（取不到时回退 `agent.model.current()`）查判类缓存：
+- 命中 **B** 或尚未判类 → 返回约束文案（强化：明确禁止 + 反例 + 指向 reasoning 通道 + 禁止用代码围栏绕过）
+- 命中 **A** → 返回空串，段落自动消失，**干净模型零扰动**
+
+因为注册的是 section 而不是改写请求，即使上下文里拿不到模型信息也不会报错（保守注入）。
 
 ## 六、工作原理（一屏看懂）
 
