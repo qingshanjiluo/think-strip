@@ -1,0 +1,41 @@
+{
+  "name": "think-strip",
+  "version": "1.1.0",
+  "description": "自识别剥离混在正文里的 thinking 字段（think/summary/reasoning_content/思考/反思…），并把内容转投 reasoning 通道（fail-open）。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": {
+      "default": "./index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "README.md",
+    "test"
+  ],
+  "author": {
+    "name": "最中幻想",
+    "email": "andyloveanny@wechat"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/qingshanjiluo/think-strip.git"
+  },
+  "homepage": "https://github.com/qingshanjiluo/think-strip#readme",
+  "bugs": {
+    "url": "https://github.com/qingshanjiluo/think-strip/issues"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "reasoning",
+    "think-strip"
+  ]
+}
