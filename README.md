@@ -7,7 +7,7 @@
 > **仓库**：https://github.com/qingshanjiluo/think-strip
 >
 > 如果它帮你把裸露的 `think` / `summary` 标签清掉了，去仓库点个 ⭐ Star。
-> 当前版本 **v1.4.0**，34 项离线测试全绿，且已在真实会话链路中运行（见下方「实跑证据」）。
+> 当前版本 **v1.5.0**，38 项离线测试全绿，且已在真实会话链路中运行（见下方「实跑证据」）。
 
 ---
 
@@ -25,6 +25,7 @@
 | **防误伤** | 白名单 + 词根判定，`<div>`/`<p>`/`<code>` 这类普通 HTML 不动（T14 守着） |
 | **判类** | 按 `provider/model`：`overrides` → 本地缓存（7 天）→ 首轮 probe；A 类直接逐 chunk 透传，零缓冲 |
 | **提示词注入** | 走 `systemPrompt.section` 正规注册（不改 frozen 的 `options`）：默认只对**脏模型/未判类**注入「禁止在正文输出思考标签」的强化约束，干净模型零扰动；可配置 `when: always \| b-only \| off`、自定义文案与 order |
+| **卡片化显示** | Client 半部注册 conversation.chat.reasoning.body（priority 90，覆盖官方 100）：展开后的思考内容渲染为卡片——「思考内容」标签、字数/行数、生成中脉冲、可滚动正文、并标注「已由 think-strip 从正文中剥离」。保留 DSH 原生折叠行与 shimmer 摘要；bundle 仅数 KB |
 | **可观测** | 内存计数（`strippedChunks` / `movedChars` / `byModel` / `promptInjected`）、`GET /api/think-strip/stats`、`$DSH_HOME/think-strip-status.json` 自证文件（含规则条数、注入是否启用） |
 | **fail-open** | 插件内部任何异常 → 记录 error 日志 + 原样透传原始 chunk，绝不让插件故障导致对话失败 |
 | **边界** | 绝不改 `tool-call-delta.argumentsDelta`（可能是 JSON）、不改 `usage` / `finish` |

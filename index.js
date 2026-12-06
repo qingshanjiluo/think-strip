@@ -246,6 +246,8 @@ class BlockState {
     this.thinkText = ''
     this.textAccum = ''
     this.thinkOpen = false
+    this.thinkDepth = 0
+    this.thinkStack = []
     this.extraOpen = null // { index, kind }
     this.stripped = false
     this.disabled = false
@@ -404,7 +406,7 @@ class Engine {
       return [chunk]
     }
     const out = []
-    this.drain(state, out, true)
+    this.settle(state, out)
 
     // 收尾：关闭临时块
     if (state.mode === 'thinking') this.closeThinking(state, out, false)
@@ -456,6 +458,7 @@ class Engine {
       state.familyStopAtBlank = open.rule?.stopAtBlank === true
       state.thinkFamily = open.rule?.family ?? null
       state.thinkName = open.rule?.name ?? null
+      state.thinkStack = [this.ruleKey(open.rule)]
       this.emitStart(state, out, 'reasoning', state.base)
       state.startSent = true
       state.thinkOpen = true
@@ -484,6 +487,13 @@ class Engine {
 
     // 普通文本：不在这里 flush block-start，交给 drainText（它还要做一次「只有结束标签」的回溯）
     state.mode = 'text'
+  }
+
+  /** 标签身份：静态用 family，动态用名字，用于嵌套栈比对。 */
+  ruleKey(rule) {
+    if (rule === undefined || rule === null) return null
+    if (typeof rule.name === 'string' && rule.name.length > 0) return 'dyn:' + rule.name.toLowerCase()
+    return rule.family ?? null
   }
 
   /** 判断某个关闭标签是否只是「嵌套关闭」，不应结束当前思考块。 */
@@ -534,25 +544,42 @@ class Engine {
           return
         }
         if (hit !== null && hit.kind === 'complete') {
-          // 只认「同族」关闭标签：<thinking> 里的 </analysis> 属于嵌套，不算闭合
-          if (this.isNestedClose(state, hit.rule)) {
+          // 嵌套栈：只有关闭栈顶才出层；栈空了才结束整个思考块
+          const closeKey = this.ruleKey(hit.rule)
+          const top = state.thinkStack.length > 0 ? state.thinkStack[state.thinkStack.length - 1] : null
+          if (top !== null && closeKey !== null && top === closeKey) {
+            state.thinkStack.pop()
+            this.pushThinking(state, out, emitted)
+            state.hold = text.slice(index + hit.length)
+            if (state.thinkStack.length > 0) {
+              state.thinkDepth = state.thinkStack.length - 1
+              this.drainThinking(state, out, flush)
+              return
+            }
+            if (state.hold.startsWith(' ')) state.hold = state.hold.slice(1)
+            this.closeThinking(state, out, true)
+            if (state.mode === 'text') this.drainText(state, out, flush)
+            return
+          }
+          if (top !== null) {
+            // 非栈顶关闭：当作嵌套里的冗余标签吞掉
             this.pushThinking(state, out, emitted)
             state.hold = text.slice(index + hit.length)
             this.drainThinking(state, out, flush)
             return
           }
-          this.pushThinking(state, out, emitted)
-          state.hold = text.slice(index + hit.length)
-          if (state.hold.startsWith(' ')) state.hold = state.hold.slice(1)
-          this.closeThinking(state, out, true)
-          // 剩余正文立刻继续处理，别等到下一个 chunk
-          if (state.mode === 'text') this.drainText(state, out, flush)
-          return
+          // 理论上不会走到这（thinking 模式必有栈顶）：按普通文本吞掉该标签
+          emitted += text.slice(index, index + hit.length)
+          index += hit.length
+          continue
         }
-        // 嵌套标签：思考内部的 <analysis>…</analysis> 只吞标签，内容仍算思考
+        // 嵌套开始标签：只吞标签、内容仍算思考，并记一层深度
         const nested = matchRule(this.rules.opens, text, index, !flush, atLineStart, 'open')
         if (nested !== null && nested.kind === 'complete') {
           this.pushThinking(state, out, emitted)
+          const key = this.ruleKey(nested.rule)
+          if (key !== null) state.thinkStack.push(key)
+          state.thinkDepth = state.thinkStack.length - 1
           state.hold = text.slice(index + nested.length)
           this.drainThinking(state, out, flush)
           return
@@ -683,6 +710,8 @@ class Engine {
 
   openThinking(state, out, rule) {
     state.mode = 'thinking'
+    state.thinkStack = [this.ruleKey(rule)]
+    state.thinkText = ''
     state.stripped = true
     state.familyStopAtBlank = rule?.stopAtBlank === true
     this.flushPendingStart(state, out)
@@ -703,9 +732,14 @@ class Engine {
     if (state.mode !== 'thinking') return
     state.mode = 'text'
     state.familyStopAtBlank = false
+    state.thinkDepth = 0
+    state.thinkStack = []
+    state.thinkFamily = null
+    state.thinkName = null
     if (state.thinkOpen && closeBlock) {
       this.emitEnd(state, out, 'reasoning', state.activeIndex, state.thinkText)
       state.thinkOpen = false
+      state.thinkText = ''
       state.activeKind = 'text'
       // 之后的正文必须落到新 index（base 若是 text 则可用 base？base 已被思考占用则不能）
       state.activeIndex = state.baseKind === 'text' ? state.base : this.allocIndex()
@@ -743,10 +777,23 @@ class Engine {
     return index === 0 ? this.lastCharCache ?? '\n' : text[index - 1]
   }
 
+  /** 反复推进直到稳定：处理「关块后又开新块」留下的残余 hold。 */
+  settle(state, out) {
+    for (let guard = 0; guard < 64; guard += 1) {
+      const snapshot = String(state.mode) + ':' + state.hold.length + ':' + String(state.thinkOpen) + ':' + state.thinkText.length
+      this.drain(state, out, true)
+      // 只有「没有残余内容」时才收尾未闭合的思考块，否则会掐掉刚打开的块
+      if (state.hold.length === 0 && state.mode === 'thinking') this.closeThinking(state, out, true)
+      if (state.hold.length === 0 && state.mode === 'text') return
+      const next = String(state.mode) + ':' + state.hold.length + ':' + String(state.thinkOpen) + ':' + state.thinkText.length
+      if (next === snapshot) return
+    }
+  }
+
   flushThinkingAll(out) {
     for (const state of this.blocks.values()) {
       if (state.disabled || state.finished) continue
-      this.drain(state, out, true)
+      this.settle(state, out)
       if (state.mode === 'thinking') this.closeThinking(state, out, true)
       this.flushPendingStart(state, out)
     }
@@ -757,7 +804,7 @@ class Engine {
     for (const state of this.blocks.values()) {
       if (state.disabled) continue
       if (state.finished) continue
-      this.drain(state, out, true)
+      this.settle(state, out)
       if (state.mode === 'thinking') this.closeThinking(state, out, true)
       if (state.activeKind === 'reasoning' && state.thinkOpen && state.activeIndex !== state.base) {
         this.emitEnd(state, out, 'reasoning', state.activeIndex, state.thinkText)
