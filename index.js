@@ -940,7 +940,9 @@ function apply(ctx, config = {}) {
   const promptDispose = installPromptSection(engine, systemPrompt, ctx)
 
   // 自证文件：不依赖 HTTP 与日志，重启后看这个文件就知道插件跑没跑
+  // 离线测试会设置 THINK_STRIP_NO_STATUS=1，避免测试进程覆盖真实运行态
   try {
+    if (process.env.THINK_STRIP_NO_STATUS === '1') throw new Error('status disabled for tests')
     const home = process.env.DSH_HOME || path.join(process.env.USERPROFILE || process.env.HOME || '.', '.dsh')
     writeFileSync(
       path.join(home, 'think-strip-status.json'),

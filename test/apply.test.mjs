@@ -1,3 +1,4 @@
+process.env.THINK_STRIP_NO_STATUS = '1'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import plugin, { apply } from '../index.js'
