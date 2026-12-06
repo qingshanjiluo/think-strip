@@ -17,6 +17,8 @@
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
 import path from 'node:path'
 
+const PACKAGE = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
+
 export const name = 'think-strip'
 
 /** 只读诊断路由；不依赖任何第三方包。 */
@@ -778,6 +780,7 @@ function wrapStream(upstream, engine, key, mode) {
 // ── 插件入口 ────────────────────────────────────────────────────────────────
 function apply(ctx, config = {}) {
   const engine = new Engine(config, ctx?.logger)
+  const webServer = ctx?.webServer ?? (typeof ctx?.get === 'function' ? ctx.get('webServer') : undefined)
 
   ctx.on('llm/stream', (options, next) => {
     if (engine.config.enabled === false) return next()
@@ -790,7 +793,7 @@ function apply(ctx, config = {}) {
   })
 
   // 诊断出口：GET /api/think-strip/stats
-  if (ctx?.webServer !== undefined && typeof ctx.webServer.register === 'function') {
+  if (webServer !== undefined && typeof webServer.register === 'function') {
     const dispose = ctx.webServer.register({
       kind: 'prefix',
       path: '/api/think-strip',
@@ -825,6 +828,31 @@ function apply(ctx, config = {}) {
   }
 
   engine.log('info', 'think-strip: ready (fail-open)')
+
+  // 自证文件：不依赖 HTTP 与日志，重启后看这个文件就知道插件跑没跑
+  try {
+    const home = process.env.DSH_HOME || path.join(process.env.USERPROFILE || process.env.HOME || '.', '.dsh')
+    writeFileSync(
+      path.join(home, 'think-strip-status.json'),
+      JSON.stringify({
+        pid: process.pid,
+        startedAt: Date.now(),
+        version: PACKAGE.version,
+        enabled: engine.config.enabled !== false,
+        routes: webServer !== undefined && typeof webServer.register === 'function',
+        stats: engine.stats,
+        config: {
+          maxTagHoldChars: engine.config.maxTagHoldChars,
+          stripInCodeFence: engine.config.stripInCodeFence,
+          dropThinkingInsteadOfMove: engine.config.dropThinkingInsteadOfMove,
+        },
+      }, null, 2),
+      'utf8',
+    )
+  } catch {
+    /* 自证文件写失败不影响主链路 */
+  }
+
   return { engine }
 }
 
@@ -838,5 +866,5 @@ function stripStreamForTest(chunks, config = {}, logger = null) {
 
 export const __internals = { Engine, DEFAULTS, buildRules, matchRule, BlockState, wrapStream, stripStreamForTest }
 
-export default { name, apply }
+export default { name, inject, apply }
 export { apply, stripStreamForTest }
