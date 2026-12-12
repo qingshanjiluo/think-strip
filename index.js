@@ -927,10 +927,33 @@ function wrapStream(upstream, engine, key, mode) {
     return dispose
   }
 
+/**
+ * 取一个宿主服务，且绝不抛错。
+ *
+ * Cordis 在插件未声明对应 inject 时，访问 `ctx.<service>` 会抛
+ * "cannot get property ... without inject"，而 `ctx.get(name)` 同样可能抛。
+ * 插件必须以「可选能力」姿态出现：服务不在就跳过该能力，不能因此激活失败。
+ */
+function safeService(ctx, name) {
+  try {
+    const direct = ctx?.[name]
+    if (direct !== undefined) return direct
+  } catch {
+    /* not injected for this name */
+  }
+  try {
+    const viaGet = typeof ctx?.get === 'function' ? ctx.get(name) : undefined
+    if (viaGet !== undefined) return viaGet
+  } catch {
+    /* not injected for this name */
+  }
+  return undefined
+}
+
 function apply(ctx, config = {}) {
   const engine = new Engine(config, ctx?.logger)
-  const webServer = ctx?.webServer ?? (typeof ctx?.get === 'function' ? ctx.get('webServer') : undefined)
-  const systemPrompt = ctx?.systemPrompt ?? (typeof ctx?.get === 'function' ? ctx.get('systemPrompt') : undefined)
+  const webServer = safeService(ctx, 'webServer')
+  const systemPrompt = safeService(ctx, 'systemPrompt')
 
   ctx.on('llm/stream', (options, next) => {
     if (engine.config.enabled === false) return next()
